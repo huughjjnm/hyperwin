@@ -32,3 +32,15 @@ Rebuild the Gunyah firmware (`GunyahKernel-AARCH64 RELEASE_GCC`, `GUNYAH_EFI.fd`
 - Not validated on a physical iPA2575 or in QEMU; this is an unverified firmware experiment.
 - The test8 single merged range `0x113000000/0x59000000` early exit and the `0xf0000000/0x7c000000` `0x50` bugcheck are separate app/GenieZone issues and are not addressed by this patch.
 - If Windows still reports `INTERNAL_POWER_ERROR (0xA0)` after `[8/8]`, the remaining problem is PSCI `CPU_ON` context handling on GenieZone, not MADT.
+
+## Physical iPA2575 validation (2026-12-22)
+
+The R12 lab test package (`HyperWin-Lab-Test8-R12`, debug build, application id `dev.hyperwin.lab.timer5`) was exercised on a physical MediaTek iPA2575 / MT8799 device running Android 17 (`DPD2438D_A_17.2.13.1.W10`, SDK 37).
+
+- Configuration: `8 cores`, `3 GB memory`, `3664 x 2064`, `debug.hyperwin.merge=1`.
+- Windows 11 ARM64 booted to the desktop. Task Manager (Performance -> CPU) showed `MediaTek MT8799` with **8 logical processors** (`逻辑处理器: 8`), 8 cores, and Windows memory use of about `2.4/3.0 GB`; the VM remained up for more than 9 minutes with live audio/GPU/live data still updating.
+- HyperWin marks from the successful run: `marks[12]=0xa7a6a5a4a3a2a1` (the 7 secondary cores reached the R12 trampoline), `marks[14]=0x1015212`, `marks[15]=0x214994`, `marks[16]=0x355498`, `marks[19]=0xe07c8000675a00`.
+- Earlier tests in the session: `1 core / 3 GB` reached the desktop; `4 cores / 3 GB` reached the Windows welcome screen and desktop; `8 cores / 3 GB` reached the desktop and Task Manager confirmed 8 logical processors. An earlier 8-core/3GB attempt had once hit `KMODE_EXCEPTION_NOT_HANDLED (0x1E)`, but it did not reproduce after the successful 1-core and 4-core runs; stability is still being observed.
+- Still failing on this Android 17 build: `3.5 GB`, `4 GB`, and `5 GB` configurations cause crosvm to exit with status 1 in about 20-25 ms; `3 GB` with `debug.hyperwin.merge=0` also fails. Force-stopping background apps did not help, so this is not a simple OOM. The likely area is GenieZone/crosvm handling of the multiple file-backed memory ranges or the single merged range when guest RAM passes the 3 GB layout, but crosvm stderr and kernel logs are unavailable to an unprivileged shell, so the exact kernel-side error is not confirmed.
+
+Important: this is validation of the R12 test package (which includes its own R12 PSCI `CPU_ON` workaround), not direct validation of the EDK2 `multicore-gicc.patch` artifact in this directory. The patch remains an unverified experiment.

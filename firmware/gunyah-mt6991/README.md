@@ -18,11 +18,14 @@ With 8 vCPUs and crosvm's GICR base `0x3FEF0000`, the expected console is `ArmOb
 
 ## Apply
 
+The upstream `ArmGicCParser.c` uses CRLF line endings while this patch is LF. Normalize that file first, then apply from the EDK2 tree after the HyperWin/edk2-gunyah patches:
+
 ```sh
-patch -p1 < multicore-gicc.patch
+sed -i 's/\r$//' DynamicTablesPkg/Library/FdtHwInfoParserLib/Arm/Gic/ArmGicCParser.c
+patch -p1 < firmware/gunyah-mt6991/multicore-gicc.patch
 ```
 
-Apply inside the EDK2 tree after the HyperWin/edk2-gunyah patches. Rebuild the Gunyah firmware (`GunyahKernel-AARCH64 RELEASE_GCC`, `GUNYAH_EFI.fd`).
+Rebuild the Gunyah firmware (`GunyahKernel-AARCH64 RELEASE_GCC`, `GUNYAH_EFI.fd`).
 
 ## Caveats
 

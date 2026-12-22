@@ -1,0 +1,331 @@
+--- a/DynamicTablesPkg/Library/FdtHwInfoParserLib/Arm/Gic/ArmGicCParser.c
++++ b/DynamicTablesPkg/Library/FdtHwInfoParserLib/Arm/Gic/ArmGicCParser.c
+@@ -171,7 +171,6 @@
+   IN  OUT       CM_ARM_GICC_INFO  *GicCInfoBuffer
+   )
+ {
+-  EFI_STATUS   Status;
+   CONST UINT8  *Data;
+   INT32        DataSize;
+   INT32        CpuNode;
+@@ -187,9 +186,12 @@
+   }
+ 
+   CpuNode = CpusNode;
+-  for (Index = 0; Index < CpuCount; Index++) {
+-    Status = FdtGetNextNamedNodeInBranch (Fdt, CpusNode, "cpu", &CpuNode);
+-    if (EFI_ERROR (Status)) {
++  Index = 0;
++  FdtForEachSubnode (CpuNode, Fdt, CpusNode) {
++    if (!FdtNodeIsCompatible (Fdt, CpuNode, &CpuCompatibleInfo)) {
++      continue;
++    }
++    if (Index >= CpuCount) {
+       goto exit_handler;
+     }
+ 
+@@ -199,6 +201,10 @@
+     }
+ 
+     Capacity[Index] = Fdt32ToCpu (*(UINT32 *)Data);
++    Index++;
++  }
++  if (Index != CpuCount) {
++    goto exit_handler;
+   }
+ 
+   for (Index = 0; Index < CpuCount; Index++) {
+@@ -227,6 +233,61 @@
+   FreePool (Capacity);
+ }
+ 
++#define HW_MAX_VCPUS  64
++
++/** Derive the number of vCPUs from the GICv3 redistributor region size.
++  crosvm reserves one 0x20000 frame per vCPU even if the CPU nodes in the
++  device tree collapsed to one entry, so the GICR range is the authoritative
++  vCPU count on this platform.
++**/
++STATIC
++UINT32
++EFIAPI
++GetGicRFrameCount (
++  IN  CONST VOID  *Fdt,
++  IN        INT32  CpusNode
++  )
++{
++  INT32        IntcNode;
++  INT32        AddressCells;
++  INT32        SizeCells;
++  INT32        DataSize;
++  UINT32       RegSize;
++  UINT64       GicRSize;
++  CONST UINT8  *Data;
++  CONST UINT8  *SizeValue;
++
++  if (EFI_ERROR (FdtGetIntcParentNode (Fdt, CpusNode, &IntcNode))) {
++    return 0;
++  }
++  if (EFI_ERROR (FdtGetParentAddressInfo (Fdt, IntcNode, &AddressCells, &SizeCells))) {
++    return 0;
++  }
++  if ((AddressCells < 1) || (AddressCells > 2) ||
++      (SizeCells < 1) || (SizeCells > 2))
++  {
++    return 0;
++  }
++
++  RegSize = (AddressCells + SizeCells) * sizeof (UINT32);
++  Data = FdtGetProp (Fdt, IntcNode, "reg", &DataSize);
++  if ((Data == NULL) || (DataSize < (INT32)(2 * RegSize)) ||
++      ((DataSize % RegSize) != 0))
++  {
++    return 0;
++  }
++
++  SizeValue = Data + sizeof (UINT32) *
++              GET_DT_REG_SIZE_OFFSET (1, AddressCells, SizeCells);
++  GicRSize = (AddressCells == 2) ? Fdt64ToCpu (*(UINT64 *)SizeValue) :
++                                  Fdt32ToCpu (*(UINT32 *)SizeValue);
++  if (GicRSize < 0x20000) {
++    return 0;
++  }
++  GicRSize /= 0x20000;
++  return (GicRSize > HW_MAX_VCPUS) ? HW_MAX_VCPUS : (UINT32)GicRSize;
++}
++
+ /** Parse a "cpus" node and its children "cpu" nodes.
+ 
+   Create as many CM_ARM_GICC_INFO structures as "cpu" nodes.
+@@ -253,12 +314,15 @@
+   OUT       UINTN              *CpuCount
+   )
+ {
+-  EFI_STATUS  Status;
+-  INT32       CpuNode;
+-  UINT32      CpuNodeCount;
+-  INT32       AddressCells;
+-
++  EFI_STATUS        Status;
++  INT32             CpuNode;
++  UINT32            CpuNodeCount;
++  UINT32            GicRCount;
++  UINT32            TotalCount;
++  INT32             AddressCells;
+   UINT32            Index;
++  UINT64            MpIdr;
++  CM_ARM_GICC_INFO  *GicCInfo;
+   CM_ARM_GICC_INFO  *GicCInfoBuffer;
+   UINT32            GicCInfoBufferSize;
+ 
+@@ -273,45 +337,39 @@
+     return EFI_ABORTED;
+   }
+ 
+-  // Count the number of "cpu" nodes under the "cpus" node.
+-  Status = FdtCountNamedNodeInBranch (Fdt, CpusNode, "cpu", &CpuNodeCount);
+-  if (EFI_ERROR (Status)) {
+-    ASSERT (0);
+-    return Status;
++  // Count the compatible direct children of the "cpus" node. Traversing the
++  // child list directly also works when the nodes are named "cpu@<mpidr>".
++  CpuNodeCount = 0;
++  FdtForEachSubnode (CpuNode, Fdt, CpusNode) {
++    if (FdtNodeIsCompatible (Fdt, CpuNode, &CpuCompatibleInfo)) {
++      CpuNodeCount++;
++    }
+   }
+ 
+-  if (CpuNodeCount == 0) {
++  GicRCount = (GicVersion == 3) ? GetGicRFrameCount (Fdt, CpusNode) : 0;
++  TotalCount = (GicRCount > CpuNodeCount) ? GicRCount : CpuNodeCount;
++  if (TotalCount == 0) {
+     ASSERT (0);
+     return EFI_NOT_FOUND;
+   }
+ 
+-  *CpuCount = CpuNodeCount;
+-
+-  // Allocate memory for CpuNodeCount CM_ARM_GICC_INFO structures.
+-  GicCInfoBufferSize = CpuNodeCount * sizeof (CM_ARM_GICC_INFO);
++  // Allocate memory for the CM_ARM_GICC_INFO structures (one per vCPU).
++  GicCInfoBufferSize = TotalCount * sizeof (CM_ARM_GICC_INFO);
+   GicCInfoBuffer     = AllocateZeroPool (GicCInfoBufferSize);
+   if (GicCInfoBuffer == NULL) {
+     ASSERT (0);
+     return EFI_OUT_OF_RESOURCES;
+   }
+ 
+-  CpuNode = CpusNode;
+-  for (Index = 0; Index < CpuNodeCount; Index++) {
+-    Status = FdtGetNextNamedNodeInBranch (Fdt, CpusNode, "cpu", &CpuNode);
+-    if (EFI_ERROR (Status)) {
+-      ASSERT (0);
+-      if (Status == EFI_NOT_FOUND) {
+-        // Should have found the node.
+-        Status = EFI_ABORTED;
+-      }
+-
+-      goto exit_handler;
++  Index = 0;
++  FdtForEachSubnode (CpuNode, Fdt, CpusNode) {
++    if (!FdtNodeIsCompatible (Fdt, CpuNode, &CpuCompatibleInfo)) {
++      continue;
+     }
+ 
+-    // Parse the "cpu" node.
+-    if (!FdtNodeIsCompatible (Fdt, CpuNode, &CpuCompatibleInfo)) {
++    if (Index >= CpuNodeCount) {
+       ASSERT (0);
+-      Status = EFI_UNSUPPORTED;
++      Status = EFI_ABORTED;
+       goto exit_handler;
+     }
+ 
+@@ -326,13 +384,34 @@
+       ASSERT (0);
+       goto exit_handler;
+     }
+-  } // for
++
++    Index++;
++  }
++
++  if (Index != CpuNodeCount) {
++    ASSERT (0);
++    Status = EFI_ABORTED;
++    goto exit_handler;
++  }
++
++  // If the device tree collapsed the CPU nodes (for example because every
++  // vCPU reported the same MPIDR), synthesize the missing GICC entries from
++  // the GICR frame count. crosvm numbers vCPUs linearly, matching MPIDR Aff0.
++  for (Index = CpuNodeCount; Index < TotalCount; Index++) {
++    GicCInfo = &GicCInfoBuffer[Index];
++    MpIdr = Index;
++    GicCInfo->CPUInterfaceNumber = 0;
++    GicCInfo->AcpiProcessorUid   = (UINT32)MpIdr;
++    GicCInfo->Flags              = EFI_ACPI_6_3_GIC_ENABLED;
++    GicCInfo->MPIDR              = MpIdr;
++  }
+ 
+   CpusEfficiencyClassParser (Fdt, CpusNode, CpuNodeCount, GicCInfoBuffer);
+ 
++  *CpuCount = TotalCount;
+   Status = CreateCmObjDesc (
+              CREATE_CM_ARM_OBJECT_ID (EArmObjGicCInfo),
+-             CpuNodeCount,
++             TotalCount,
+              GicCInfoBuffer,
+              GicCInfoBufferSize,
+              NewGicCmObjDesc
+@@ -594,6 +673,11 @@
+   CONST UINT8  *GicCValue;
+   CONST UINT8  *GicVValue;
+   CONST UINT8  *GicHValue;
++  CONST UINT8  *GicRValue;
++  CONST UINT8  *GicRSizeValue;
++  UINT64        GicRBase;
++  UINT64        GicRSize;
++  UINT64        GicRStride;
+ 
+   CONST UINT8  *Data;
+   INT32        DataSize;
+@@ -609,6 +693,11 @@
+   GicCValue = NULL;
+   GicVValue = NULL;
+   GicHValue = NULL;
++  GicRValue = NULL;
++  GicRSizeValue = NULL;
++  GicRBase = 0;
++  GicRSize = 0;
++  GicRStride = 0;
+ 
+   // Get the #address-cells and #size-cells property values.
+   Status = FdtGetParentAddressInfo (
+@@ -724,11 +813,32 @@
+     }
+   }
+ 
++  // HyperWin: the GICR region is the second "reg" entry (index 1). Windows' GICv3
++  // driver expects each GICC to carry the base of that CPU's own redistributor frame
++  // in GICRBaseAddress; a zero there leaves the secondary CPUs unusable.
++  GicRValue = Data + (sizeof (UINT32) *
++                      GET_DT_REG_ADDRESS_OFFSET (1, AddressCells, SizeCells));
++  GicRSizeValue = Data + (sizeof (UINT32) *
++                          (GET_DT_REG_ADDRESS_OFFSET (1, AddressCells, SizeCells) +
++                           AddressCells));
++  if (AddressCells == 2) {
++    GicRBase = Fdt64ToCpu (*(UINT64 *)GicRValue);
++    GicRSize = Fdt64ToCpu (*(UINT64 *)GicRSizeValue);
++  } else {
++    GicRBase = Fdt32ToCpu (*(UINT32 *)GicRValue);
++    GicRSize = Fdt32ToCpu (*(UINT32 *)GicRSizeValue);
++  }
++  if ((GicRBase != 0) && (GicRSize != 0) && (GicCCmObjDesc->Count != 0)) {
++    GicRStride = GicRSize / GicCCmObjDesc->Count;
++    if (GicRStride < 0x20000) {
++      GicRStride = 0x20000;
++    }
++  }
++
+   // Patch the relevant fields of the CM_ARM_GICC_INFO objects.
+   if (AddressCells == 2) {
+     for (Index = 0; Index < GicCCmObjDesc->Count; Index++) {
+-      // GicR is discribed by the CM_ARM_GIC_REDIST_INFO object.
+-      GicCInfo[Index].GICRBaseAddress     = 0;
++      GicCInfo[Index].GICRBaseAddress     = GicRBase + (UINT64)Index * GicRStride;
+       GicCInfo[Index].PhysicalBaseAddress = (GicCValue == NULL) ? 0 :
+                                             Fdt64ToCpu (*(UINT64 *)GicCValue);
+       GicCInfo[Index].GICH = (GicHValue == NULL) ? 0 :
+@@ -738,8 +848,7 @@
+     }
+   } else {
+     for (Index = 0; Index < GicCCmObjDesc->Count; Index++) {
+-      // GicR is discribed by the CM_ARM_GIC_REDIST_INFO object.
+-      GicCInfo[Index].GICRBaseAddress     = 0;
++      GicCInfo[Index].GICRBaseAddress     = GicRBase + (UINT64)Index * GicRStride;
+       GicCInfo[Index].PhysicalBaseAddress = (GicCValue == NULL) ? 0 :
+                                             Fdt32ToCpu (*(UINT32 *)GicCValue);
+       GicCInfo[Index].GICH = (GicHValue == NULL) ? 0 :
+@@ -1016,15 +1125,20 @@
+     goto exit_handler;
+   }
+ 
+-  CpuNode = CpusNode;
+-  for (Index = 0; Index < CpuCount; Index++) {
+-    Status = FdtGetNextNamedNodeInBranch (Fdt, CpusNode, "cpu", &CpuNode);
+-    if (EFI_ERROR (Status)) {
++  Index  = 0;
++  FdtForEachSubnode (CpuNode, Fdt, CpusNode) {
++    if (!FdtNodeIsCompatible (Fdt, CpuNode, &CpuCompatibleInfo)) {
++      continue;
++    }
++    if (Index >= CpuCount) {
+       Status = EFI_UNSUPPORTED;
+       goto exit_handler;
+     }
+-
+-    CpuPhandles[Index] = FdtGetPhandle (Fdt, CpuNode);
++    CpuPhandles[Index++] = FdtGetPhandle (Fdt, CpuNode);
++  }
++  if (Index != CpuCount) {
++    Status = EFI_UNSUPPORTED;
++    goto exit_handler;
+   }
+ 
+   Node                    = &Nodes[0];
+@@ -1320,10 +1434,11 @@
+   }
+ 
+   // Describe the clusters, referencing the GicC objects just added.
++  // The PPTT/CPU topology is optional: keep the MADT if the topology
++  // cannot be described (e.g. collapsed CPU nodes on GenieZone).
+   Status = CpuMapParser (FdtParserHandle, FdtBranch, (UINT32)CpuCount, GicCTokens);
+   if (EFI_ERROR (Status)) {
+-    ASSERT (0);
+-    goto exit_handler;
++    Status = EFI_SUCCESS;
+   }
+ 
+ exit_handler:

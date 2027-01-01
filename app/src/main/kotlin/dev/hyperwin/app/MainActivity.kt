@@ -1337,7 +1337,8 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                         guestDisplay.vmStopped()
                         runOnUiThread {
                             // A stop while still starting is reported, and handled, by the start below.
-                            if (isFinishing || starting) return@runOnUiThread
+                            if (isFinishing) { WindowsService.stop(); return@runOnUiThread }
+                            if (starting) return@runOnUiThread
                             if (AvfLaunch.lastStopWasReboot) {
                                 startWindows(restart = true)
                             } else {

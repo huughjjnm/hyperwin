@@ -668,7 +668,9 @@ object AvfLaunch {
         HidInput.stop()
         GuestAgent.stop()
         HwGpu.stop()
-        WindowsService.stop()
+        // A reboot is followed at once by a new VM in this app: the foreground service stays up across
+        // it, so no new startForeground() deadline is armed while the phone boots that VM.
+        if (!lastStopWasReboot) WindowsService.stop()
         runCatching { onVmStopped() }
         if (window != null && sharedWindow === window) {
             sharedWindow = null
